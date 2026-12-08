@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Suomen lentosää 3.1. Kahdentoista EF-kentän METAR- ja TAF-vertailu.
+"""Suomen lentosää. Kahdentoista EF-kentän METAR- ja TAF-vertailu.
 
     python lentosaa.py
     python lentosaa.py --seuraa
+    python lentosaa.py --verkkoon --tulos public/index.html
 
-Python 3.10+ ja verkkoyhteys. Tuottaa itsenäisen lentosaa.html-raportin.
+Python 3.10+ ja verkkoyhteys. Verkkoversio hakee säät myös selaimessa.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import re
 import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 from html.parser import HTMLParser
@@ -254,7 +257,7 @@ class Forecast:
 
     @property
     def revision(self):
-        words = self.raw.split()
+        words = self.raw.rstrip("=").split()
         return self.issued, ("CNL" in words or "NIL" in words), "COR" in words, "AMD" in words
 
     def weather_at(self, when: datetime) -> Weather:
@@ -469,9 +472,13 @@ def get_observations(now, codes=None):
         previous = observations.get(c)
         if at > now or (previous and (at, " COR " in raw) <= previous.revision):
             continue
-        body = re.split(r"\b(?:NOSIG|BECMG|TEMPO|PROB\d\d|RMK)\b", raw.upper(), maxsplit=1)[0]
-        observations[c] = Observation(at, MISSING.changed(decode_weather(body.rstrip("=").split())), raw)
+        observations[c] = read_observation(at, raw)
     return observations
+
+
+def read_observation(at, raw):
+    body = re.split(r"\b(?:NOSIG|BECMG|TEMPO|PROB\d\d|RMK)\b", raw.upper(), maxsplit=1)[0]
+    return Observation(at, MISSING.changed(decode_weather(body.rstrip("=").split())), raw)
 
 
 def cycle_observations(start, retry_late):
@@ -982,6 +989,8 @@ def hours_for(code, issues, bulletin, now):
         )
     end = now + DAY
     cuts = {now, end}
+    if bulletin and now < bulletin.end < end:
+        cuts.add(bulletin.end)
     cuts.update(t for t, _ in issues if now < t < end)
     for r in rules:
         cuts.update(t for t in (r.start, r.end) if now < t < end)
@@ -990,7 +999,8 @@ def hours_for(code, issues, bulletin, now):
     cuts = sorted(cuts)
     periods = []
     for a, b in zip(cuts, cuts[1:]):
-        append_period(periods, a, b, airport_state(info_at(issues, code, a), rules, a, reliable))
+        covered = reliable and a < bulletin.end
+        append_period(periods, a, b, airport_state(info_at(issues, code, a), rules, a, covered))
     return periods, rules
 
 
@@ -1260,7 +1270,7 @@ def weather_leads(fields, now, open_only):
     return periods
 
 
-def build_report(now, observations, forecasts, issues, bulletin):
+def build_report(now, observations, forecasts, issues, bulletin, *, check_runways=False):
     fields = {}
     for c in AIRPORTS:
         obs = observations.get(c)
@@ -1269,6 +1279,8 @@ def build_report(now, observations, forecasts, issues, bulletin):
         wind = parse_wind(obs.raw) if fresh else None
         hrs, rules = hours_for(c, issues, bulletin, now)
         info = info_at(issues, c, now)
+        if check_runways and info:
+            rules.append(Rule("runway_check", now, now + DAY, (), 0, "Kiitotietiedot tarkistettava"))
         fc = forecasts.get(c, [])
         approach = approaches(c, info, rules, now, w, wind)
         segments = timeline(fc, now, now + DAY)
@@ -1663,6 +1675,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:7px;background:#edf2f2;b
 @media(max-width:600px){.axis{min-width:880px}.plot{margin-top:5px;padding-bottom:3px}.rail{margin-top:3px}}
 @media(min-width:1001px) and (max-height:820px){main{padding-top:8px}header{margin-bottom:8px}h1{font-size:30px}.hero{padding:8px 14px}.hero h2{font-size:21px}.rail{margin-top:7px;height:28px}.section-head{margin:8px 0 5px}.card{padding:6px 9px 5px}.card-id{font-size:1.32rem}.weather{margin:3px 0 1px}.field-detail{padding-top:3px}.foot{margin-top:6px}.board{gap:6px}}
 @media screen and (min-width:1200px) and (max-height:925px){.board{grid-template-columns:repeat(6,minmax(0,1fr))}}
+.live-strip{font-size:.83rem;color:#425568;line-height:1.55;margin:.4rem 0 1rem}.live-strip a{color:inherit}.live-strip [role=status]{font-weight:650;margin-right:.65rem}
 @media print{.filters,.switch,.chevron{display:none}.axis{min-width:0}.board{grid-template-columns:repeat(3,1fr)}.card,.hero,.band{print-color-adjust:exact;break-inside:avoid}main{padding:0}}
 """
 
@@ -1685,41 +1698,44 @@ function dates() {
     all(".band",track).forEach((b,i)=>{b.title=lis[i].textContent;b.setAttribute("aria-label",b.title)});
   });
 }
-all("[data-zone]").forEach(b=>b.onclick=()=>{
-  zone=b.dataset.zone;all("[data-zone]").forEach(x=>x.setAttribute("aria-pressed",x===b));dates();
-});
-all(".track-set").forEach(track=>{
-  const bands=all(".band",track), list=all(".chronology li",track), pick=track.querySelector("select");
-  const prev=track.querySelector(".prev"), next=track.querySelector(".next");
-  function choose(i) {
-    bands.forEach((b,j)=>{b.classList.toggle("active",i===j);b.setAttribute("aria-pressed",i===j)});
-    const times=all("time",list[i]);
-    const when=track.querySelector(".chosen-time");
-    when.replaceChildren(times[0].cloneNode(true),"–",times[1].cloneNode(true));
-    track.querySelector(".chosen-codes").replaceChildren(...[...list[i].lastElementChild.childNodes].map(n=>n.cloneNode(true)));
-    pick.value=i;
-    prev.disabled=i===0;next.disabled=i===bands.length-1;
-    const plot=track.querySelector(".plot"), band=bands[i];
-    if(plot.offsetWidth && plot.scrollWidth>plot.clientWidth) {
-      plot.scrollLeft+=band.getBoundingClientRect().left-plot.getBoundingClientRect().left-(plot.clientWidth-band.offsetWidth)/2;
+function bindDashboard() {
+  all("[data-zone]").forEach(b=>b.onclick=()=>{
+    zone=b.dataset.zone;all("[data-zone]").forEach(x=>x.setAttribute("aria-pressed",x===b));dates();
+  });
+  all(".track-set").forEach(track=>{
+    const bands=all(".band",track), list=all(".chronology li",track), pick=track.querySelector("select");
+    const prev=track.querySelector(".prev"), next=track.querySelector(".next");
+    function choose(i) {
+      bands.forEach((b,j)=>{b.classList.toggle("active",i===j);b.setAttribute("aria-pressed",i===j)});
+      const times=all("time",list[i]);
+      const when=track.querySelector(".chosen-time");
+      when.replaceChildren(times[0].cloneNode(true),"–",times[1].cloneNode(true));
+      track.querySelector(".chosen-codes").replaceChildren(...[...list[i].lastElementChild.childNodes].map(n=>n.cloneNode(true)));
+      pick.value=i;
+      prev.disabled=i===0;next.disabled=i===bands.length-1;
+      const plot=track.querySelector(".plot"), band=bands[i];
+      if(plot.offsetWidth && plot.scrollWidth>plot.clientWidth) {
+        plot.scrollLeft+=band.getBoundingClientRect().left-plot.getBoundingClientRect().left-(plot.clientWidth-band.offsetWidth)/2;
+      }
     }
-  }
-  bands.forEach((b,i)=>b.onclick=()=>choose(i));
-  prev.onclick=()=>choose(Number(pick.value)-1); next.onclick=()=>choose(Number(pick.value)+1);
-  pick.onchange=()=>choose(Number(pick.value));choose(0);
-});
-all("[data-track]").forEach(b=>b.onclick=()=>{
-  all("[data-track]").forEach(x=>x.setAttribute("aria-pressed",x===b));
-  all(".track-set").forEach(t=>t.hidden=t.id!=="track-"+b.dataset.track);
-});
-all("[data-filter]").forEach(b=>b.onclick=()=>{
-  all("[data-filter]").forEach(x=>x.setAttribute("aria-pressed",x===b));
-  all(".card").forEach(c=>c.hidden=b.dataset.filter!=="all" && c.dataset.color!==b.dataset.filter);
-});
-all(".field-detail").forEach(d=>d.addEventListener("toggle",()=>{
-  if(d.open) all(".field-detail[open]").forEach(other=>{if(other!==d) other.open=false;});
-}));
-dates();
+    bands.forEach((b,i)=>b.onclick=()=>choose(i));
+    prev.onclick=()=>choose(Number(pick.value)-1); next.onclick=()=>choose(Number(pick.value)+1);
+    pick.onchange=()=>choose(Number(pick.value));choose(0);
+  });
+  all("[data-track]").forEach(b=>b.onclick=()=>{
+    all("[data-track]").forEach(x=>x.setAttribute("aria-pressed",x===b));
+    all(".track-set").forEach(t=>t.hidden=t.id!=="track-"+b.dataset.track);
+  });
+  all("[data-filter]").forEach(b=>b.onclick=()=>{
+    all("[data-filter]").forEach(x=>x.setAttribute("aria-pressed",x===b));
+    all(".card").forEach(c=>c.hidden=b.dataset.filter!=="all" && c.dataset.color!==b.dataset.filter);
+  });
+  all(".field-detail").forEach(d=>d.addEventListener("toggle",()=>{
+    if(d.open) all(".field-detail[open]").forEach(other=>{if(other!==d) other.open=false;});
+  }));
+  dates();
+}
+bindDashboard();
 function checkAge() {
   const reportTime=document.querySelector("header time").dateTime;
   const old=Date.now()-Date.parse(reportTime)>90*60*1000;
@@ -1759,7 +1775,8 @@ document.addEventListener("visibilitychange", checkPublication);
 
 
 def html_report(
-    now, fields, open_track, all_track, bulletin, warnings, refresh=None, *, hosted=False, next_run=None
+    now, fields, open_track, all_track, bulletin, warnings, refresh=None, *,
+    hosted=False, next_run=None, live_seed=None, live_view=False,
 ):
     values = {c: f.assessment.first_hour for c, f in fields.items() if f.hours[0].value == "Auki"}
     winners, _ = best_codes(values)
@@ -1789,13 +1806,24 @@ def html_report(
         "<title>Suomen lentosää 3 · 12 kenttää</title><style>",
         STYLE,
         "</style></head><body><main>",
-        '<header><div><h1>Suomen lentosää</h1><p class="updated">V3.1 · 12 kenttää · Päivitetty ',
+        '<header><div><h1>Suomen lentosää</h1><p class="updated">12 kenttää · '
+        + ("Sääarvio laskettu " if live_view else "Julkaistu " if live_seed else "Päivitetty "),
         time_tag(now, "full"),
         f' <span class="zone-text">{ZONE_NAME}</span></p></div>'
         '<div class="switch" aria-label="Aikavyöhyke"><button data-zone="Europe/Helsinki" aria-pressed="true">Suomi</button>'
         '<button data-zone="UTC" aria-pressed="false">UTC</button></div></header>',
     ]
-    stale_help = "Tarkista julkaisun päivitysaika." if hosted else "Hae uudet säät ajamalla lentosaa.py."
+    if live_seed or live_view:
+        stamp = live_seed["published"] if live_seed else now.isoformat()
+        parts.append(
+            '<div class="live-strip"><span id="live-status" role="status">Näytössä julkaistu sääarvio.</span> '
+            'ATS-tietojen julkaisu <time id="ops-stamp" data-fmt="short" datetime="' + stamp + '">'
+            + utc(stamp).astimezone(LOCAL).strftime("%d.%m. %H.%M") + '</time> · '
+            '<a href="https://api.met.no/weatherapi/tafmetar/1.0/documentation">MET Norway</a> '
+            '(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). '
+            'Sääarviot lasketaan sanomista.</div>'
+        )
+    stale_help = "Tarkista julkaisun päivitysaika." if hosted or live_view else "Hae uudet säät ajamalla lentosaa.py."
     parts.append(
         f'<p hidden class="notice" id="snapshot-note">Tämä tilannekuva on yli 90 minuuttia vanha. {stale_help}</p>'
     )
@@ -1866,12 +1894,18 @@ def html_report(
         + '">AIP SUP</a> · '
         '<a href="'
         + AWC
-        + '/data/api/">NOAA Aviation Weather Center</a></p></details></footer></main><script>',
-        SCRIPT,
+        + '/data/api/">NOAA Aviation Weather Center</a></p></details></footer></main>',
     ]
+    if live_view:
+        return "".join(parts) + "</body></html>"
+    parts.extend(["<script>", SCRIPT])
     if hosted:
         parts.append(PUBLICATION_SCRIPT)
-    elif refresh == 30:
+    if live_seed:
+        payload = json_data(live_seed).replace("<", "\\u003c")
+        parts.extend(['</script><script type="application/json" id="weather-base">', payload,
+                      "</script><script>", LIVE_SCRIPT])
+    elif refresh == 30 and not hosted:
         # A local file cannot read its sibling over HTTP. Reopen it just after the next
         # fetch and at most once per minute while waiting for the writer to finish.
         check_at = (next_run or next_fetch(now)) + timedelta(seconds=15)
@@ -1880,6 +1914,331 @@ def html_report(
         )
     parts.append("</script></body></html>")
     return "".join(parts)
+
+
+def weather_seed(now, obs, forecasts, issues, bulletin, warnings):
+    rows = [["M", c, o.at.isoformat(), "", "", o.raw] for c, o in obs.items()]
+    for code, records in forecasts.items():
+        rows.extend(
+            ["T", code, f.issued.isoformat(), f.start.isoformat(), f.end.isoformat(), f.raw] for f in records
+        )
+    return {
+        "published": now.isoformat(),
+        "airports": list(AIRPORTS),
+        "rows": rows,
+        "issues": [
+            [stamp.isoformat(), {c: asdict(info) for c, info in airports.items()}]
+            for stamp, airports in issues
+        ],
+        "bulletin": asdict(bulletin) if bulletin else None,
+        "warnings": warnings,
+    }
+
+
+def json_data(value):
+    def serialize(item):
+        if isinstance(item, datetime):
+            return item.isoformat()
+        if isinstance(item, (set, frozenset)):
+            return sorted(item)
+        raise TypeError(type(item).__name__)
+
+    return json.dumps(value, default=serialize, ensure_ascii=False, separators=(",", ":"))
+
+
+def live_operations(seed, now):
+    published = utc(seed["published"])
+    data = seed["bulletin"]
+    if not published <= now < published + DAY:
+        return [], None, ["Uusi ATS- ja kiitotietojen julkaisu tarvitaan."]
+    issues = [
+        (
+            utc(stamp),
+            {
+                c: AirportInfo(i["bearings"], frozenset(i["ils"]), i["hours"], i["url"])
+                for c, i in airports.items()
+            },
+        )
+        for stamp, airports in seed["issues"]
+    ]
+    if now - published > MAX_METAR_AGE or (data and now - utc(data["issued"]) >= MAX_METAR_AGE):
+        return issues, None, ["ATS- ja kiitotietojen voimassaolo odottaa uutta GitHub-julkaisua."]
+    if not data:
+        return issues, None, []
+    notices = {
+        c: [Notice(n["ref"], n["text"], utc(n["start"]), utc(n["end"]), n["times"]) for n in values]
+        for c, values in data["notices"].items()
+    }
+    supplements = None
+    if data["supplements"] is not None:
+        supplements = {
+            c: [
+                Rule(
+                    r["kind"],
+                    utc(r["start"]),
+                    utc(r["end"]),
+                    tuple((utc(a), utc(b)) for a, b in r["windows"]),
+                    r["priority"],
+                    r["ref"],
+                    tuple(r["targets"]),
+                )
+                for r in rules
+            ]
+            for c, rules in data["supplements"].items()
+        }
+    # The publisher selected operations/NOTAMs for its own 24-hour window only.
+    end = min(utc(data["end"]), published + DAY)
+    return issues, Bulletin(utc(data["issued"]), end, notices, set(data["errors"]), supplements), []
+
+
+def merged_weather(rows, now):
+    observations, forecasts = {}, defaultdict(dict)
+    for row in rows:
+        try:
+            kind, code, stamp, begin, finish, raw = row
+            if code not in AIRPORTS or not isinstance(raw, str) or not raw:
+                continue
+            at = utc(stamp)
+            if at > now:
+                continue
+            if kind == "M":
+                if code not in observations or (at, " COR " in raw) > observations[code].revision:
+                    observations[code] = read_observation(at, raw)
+            elif kind == "T":
+                # Keep the issue even if cancelled or expired: an earlier forecast must not revive.
+                start = utc(begin) if begin else at
+                end = utc(finish) if finish else start
+                fc = parse_taf(raw, at, start, end)
+                forecasts[code].setdefault((fc.revision, start), fc)
+        except (ValueError, TypeError, SourceError):
+            continue
+    return observations, {
+        c: sorted(records.values(), key=lambda f: f.revision, reverse=True)
+        for c, records in forecasts.items()
+    }
+
+
+def browser_report(seed, readings, when):
+    now = utc(when).replace(microsecond=0)
+    obs, forecasts = merged_weather([*seed["rows"], *readings], now)
+    issues, bulletin, notices = live_operations(seed, now)
+    fields, open_track, all_track = build_report(
+        now, obs, forecasts, issues, bulletin, check_runways=bulletin is None
+    )
+    notices += [
+        ("GitHub-julkaisussa: " + w if w.startswith(("METAR-", "TAF-")) else w) for w in seed["warnings"]
+    ]
+    page = html_report(now, fields, open_track, all_track, bulletin, notices, live_view=True)
+    target = expected_observation(now)
+    waiting = [code for code in AIRPORTS if code not in obs or obs[code].at < target]
+    return json_data({"page": page, "waiting": waiting})
+
+
+# Version the two same-origin assets together so an old open tab can never mix evaluators.
+PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/"
+
+LIVE_WORKER = """
+import {loadPyodide} from "__RUNTIME__pyodide.mjs";
+const ready = (async () => {
+  const [py, response] = await Promise.all([
+    loadPyodide({indexURL: "__RUNTIME__"}),
+    fetch(new URL("__MODULE__", self.location.href))
+  ]);
+  if (!response.ok) throw new Error("Sääarvion laskentaa ei saatu ladattua.");
+  py.FS.writeFile("/home/pyodide/lentosaa.py", await response.text());
+  py.runPython("import json, lentosaa");
+  return py;
+})();
+self.onmessage = async ({data}) => {
+  try {
+    const py = await ready;
+    py.globals.set("payload", data);
+    const result = py.runPython("lentosaa.browser_report(*json.loads(payload))");
+    self.postMessage({result: JSON.parse(result)});
+  } catch (error) {
+    self.postMessage({error: String(error)});
+  }
+};
+"""
+
+
+def save_live_assets(directory):
+    source = Path(__file__).read_text(encoding="utf-8")
+    version = hashlib.sha256(source.encode()).hexdigest()[:16]
+    module = f"lentosaa-{version}.py"
+    worker = f"saatyo-{version}.js"
+    save_text(directory / module, source, public=True)
+    save_text(
+        directory / worker,
+        LIVE_WORKER.replace("__RUNTIME__", PYODIDE_URL).replace("__MODULE__", module),
+        public=True,
+    )
+    return worker
+
+
+LIVE_SCRIPT = r"""
+(() => {
+  const seed = JSON.parse(byId("weather-base").textContent);
+  const api = "https://api.met.no/weatherapi/tafmetar/1.0/tafmetar.xml?icao=";
+  const groups = [seed.airports.slice(0, 6), seed.airports.slice(6)];
+  const storageKey = "lentosaa-sanomat-v1";
+  let worker, busy = false, lastAttempt = 0, retry = true, timer, readings = [];
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(storageKey));
+    if (Array.isArray(stored)) readings = stored;
+  } catch { /* Storage is optional. */ }
+
+  function show(message) {
+    byId("live-status").textContent = message;
+    const stamp = byId("ops-stamp");
+    stamp.dateTime = seed.published;
+    dates();
+  }
+
+  function utcStamp(value) {
+    if (!value) return "";
+    const iso = /(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : value + "Z";
+    return Number.isFinite(Date.parse(iso)) ? new Date(iso).toISOString() : "";
+  }
+
+  async function fetchGroup(codes) {
+    // Use the source's HTTP cache lifetime. These simple GETs work without an API key.
+    const response = await fetch(api + codes.join(","), {signal: AbortSignal.timeout(20000)});
+    if (!response.ok) throw new Error("Säälähde " + response.status);
+    const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
+    if (xml.documentElement.localName !== "aviationProducts") throw new Error("Puuttuva sääaineisto");
+    const rows = [];
+    const child = (node, tag) => node.getElementsByTagNameNS("*", tag)[0]?.textContent.trim() || "";
+    for (const node of xml.documentElement.children) {
+      const metar = node.localName === "meteorologicalAerodromeReport";
+      if (!metar && node.localName !== "terminalAerodromeForecast") continue;
+      const code = child(node, "icaoAirportIdentifier");
+      if (!codes.includes(code)) continue;
+      const at = utcStamp(child(node, "timePosition"));
+      let raw = child(node, metar ? "metarText" : "tafText").replace(/=+$/, "").trim().replace(/\s+/g, " ");
+      if (!at || !raw || !raw.split(" ").includes(code) || Date.parse(at) > Date.now()) continue;
+      const type = child(node, metar ? "metarType" : "naisHeader").toUpperCase();
+      const words = raw.split(" ");
+      if (metar) {
+        if (type.includes("AUTO") && !words.includes("AUTO")) raw = raw.replace(/(\d{6}Z)\b/, "$1 AUTO");
+        if (type.includes("COR") && !words.includes("COR")) raw = "COR " + raw;
+        if (!/^(?:METAR|SPECI)\b/.test(raw)) raw = (type.includes("SPECI") ? "SPECI " : "METAR ") + raw;
+        rows.push(["M", code, at, "", "", raw]);
+      } else {
+        const amendment = /\bCC[A-Z]$/.test(type) ? "COR" : /\bAA[A-Z]$/.test(type) ? "AMD" : "";
+        raw = raw.replace(/^TAF\s+/, "");
+        raw = "TAF " + (amendment && !words.includes(amendment) ? amendment + " " : "") + raw;
+        const begin = utcStamp(child(node, "beginPosition")), end = utcStamp(child(node, "endPosition"));
+        if ((begin && end) || /\b(?:CNL|NIL)\b/.test(raw)) rows.push(["T", code, at, begin, end, raw]);
+      }
+    }
+    return rows;
+  }
+
+  function keepRecent(rows) {
+    const obs = new Map(), forecasts = new Map();
+    const now = Date.now();
+    for (const r of rows) {
+      if (!Array.isArray(r) || r.length !== 6 || !seed.airports.includes(r[1]) || typeof r[5] !== "string") continue;
+      const at = Date.parse(r[2]);
+      if (!Number.isFinite(at) || at > now || now-at > 48*3600000) continue;
+      if (r[0] === "M") {
+        const old = obs.get(r[1]);
+        if (!old || at > Date.parse(old[2]) || (at === Date.parse(old[2]) && /\bCOR\b/.test(r[5]))) obs.set(r[1], r);
+      } else if (r[0] === "T") {
+        forecasts.set(JSON.stringify(r), r);
+      }
+    }
+    return [...obs.values(), ...forecasts.values()];
+  }
+
+  function evaluate(rows) {
+    return new Promise((resolve, reject) => {
+      if (!worker) worker = new Worker(new URL(seed.worker, location.href), {type: "module"});
+      const fail = () => {
+        worker?.terminate(); worker = undefined; clearTimeout(limit);
+        reject(new Error("Laskentaa ei voitu ladata"));
+      };
+      const limit = setTimeout(fail, 90000);
+      worker.onerror = fail;
+      worker.onmessage = ({data}) => {
+        if (data.error) { fail(); return; }
+        clearTimeout(limit); resolve(data.result);
+      };
+      worker.postMessage(JSON.stringify([seed, rows, new Date().toISOString()]));
+    });
+  }
+
+  function render(html) {
+    const active = attr => document.querySelector("[" + attr + "][aria-pressed=true]")?.getAttribute(attr);
+    const filter = active("data-filter"), track = active("data-track");
+    const open = document.querySelector(".field-detail[open]")?.closest(".card")?.dataset.airport;
+    const footerOpen = document.querySelector("footer details")?.open;
+    const oldFocus = document.activeElement;
+    const main = document.querySelector("main");
+    const next = new DOMParser().parseFromString(html, "text/html").querySelector("main");
+    main.replaceChildren(...next.childNodes);
+    bindDashboard();
+    document.querySelector('[data-zone="' + zone + '"]')?.click();
+    document.querySelector('[data-filter="' + filter + '"]')?.click();
+    document.querySelector('[data-track="' + track + '"]')?.click();
+    const details = document.querySelector('[data-airport="' + open + '"] details');
+    if (details) details.open = true;
+    if (footerOpen) document.querySelector("footer details").open = true;
+    for (const attr of ["data-zone", "data-filter", "data-track"]) {
+      if (oldFocus?.hasAttribute(attr)) document.querySelector("[" + attr + "][aria-pressed=true]")?.focus({preventScroll:true});
+    }
+    checkAge();
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    const now = new Date();
+    const next = new Date(now);
+    next.setUTCSeconds(0, 0);
+    const minutes = retry ? [0, 21, 23, 25, 30, 51, 53, 55] : [21, 51];
+    const minute = minutes.find(m => m > now.getUTCMinutes());
+    if (minute === undefined) next.setUTCHours(next.getUTCHours()+1, minutes[0]);
+    else next.setUTCMinutes(minute);
+    timer = setTimeout(update, next-now);
+  }
+
+  async function update() {
+    if (busy) return;
+    if (document.hidden) { schedule(); return; }
+    busy = true;
+    lastAttempt = Date.now();
+    try {
+      show("Haetaan METAR- ja TAF-sanomia…");
+      const results = await Promise.allSettled(groups.map(fetchGroup));
+      const rows = results.flatMap(r => r.status === "fulfilled" ? r.value : []);
+      readings = keepRecent([...readings, ...rows]);
+      try { sessionStorage.setItem(storageKey, JSON.stringify(readings)); } catch {}
+      const metars = new Set(rows.filter(r => r[0] === "M").map(r => r[1]));
+      const tafs = new Set(rows.filter(r => r[0] === "T").map(r => r[1]));
+      if (rows.length) show("Sääsanomat haettu. Lasketaan kenttien sääarviot…");
+      const result = await evaluate(readings);
+      render(result.page);
+      retry = result.waiting.length > 0 || metars.size < seed.airports.length || tafs.size < seed.airports.length;
+      const status = !rows.length ? "Suora säähaku epäonnistui. Näytetään viimeksi saatavilla olleet sanomat."
+        : (metars.size < seed.airports.length || tafs.size < seed.airports.length)
+          ? "Säähaku osittainen · METAR " + metars.size + "/12 · TAF " + tafs.size + "/12. Muilla käytetään aiempia sanomia."
+          : "METAR ja TAF tarkistettu · 12 kenttää.";
+      show(status + (rows.length && result.waiting.length ? " Uusin METAR vielä saamatta: " + result.waiting.join(", ") + "." : ""));
+    } catch {
+      retry = true;
+      show("Sään päivitys ei onnistunut. Näytössä on edellinen laskettu tilanne.");
+    } finally {
+      busy = false; schedule();
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now()-lastAttempt >= 60000) update();
+  });
+  update();
+})();
+"""
 
 
 def print_report(now, fields, periods):
@@ -1967,6 +2326,10 @@ def main():
                         warnings.append("AIP SUP -luettelo on tarkistettava. " + str(err))
                 now = utc_now().replace(microsecond=0)
                 fields, open_track, all_track = build_report(now, obs, fc, issues, pib)
+                live_seed = None
+                if args.verkkoon:
+                    live_seed = weather_seed(now, obs, fc, issues, pib, warnings)
+                    live_seed["worker"] = save_live_assets(args.tulos.parent)
                 save_text(
                     args.tulos,
                     html_report(
@@ -1979,6 +2342,7 @@ def main():
                         args.seuraa,
                         hosted=args.verkkoon,
                         next_run=next_fetch(started),
+                        live_seed=live_seed,
                     ),
                     public=args.verkkoon,
                 )
