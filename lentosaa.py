@@ -6,6 +6,7 @@
     python lentosaa.py --verkkoon --tulos public/index.html
 
 Python 3.10+ ja verkkoyhteys. Verkkoversio hakee säät myös selaimessa.
+Pidä verkkoversion meteomaatti-*.png-kuvakkeet tämän tiedoston vieressä.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import time
 from collections import defaultdict
@@ -1710,8 +1712,9 @@ def card_html(f, now, bulletin):
         minutes_old = int((now - f.metar.at).total_seconds() // 60)
         metar_time = (" " + time_tag(f.metar.at) +
                       f' · <span data-age-at="{f.metar.at.isoformat()}">{minutes_old} min sitten</span>')
+    layers_class = " multi-sky" if f.wx.ceiling == NO_CEILING and " " in (f.wx.sky or "") else ""
     return (
-        f'<article class="card c{cls}" data-airport="{c}" data-color="{cls}" aria-label="{c}, {CLASS_NAMES[cls]}"{gradient}>'
+        f'<article class="card c{cls}{layers_class}" data-airport="{c}" data-color="{cls}" aria-label="{c}, {CLASS_NAMES[cls]}"{gradient}>'
         f'<div class="card-head"><div><div class="card-id">{station_code(c, True)}</div>'
         f'<div class="airport-name">{escape(AIRPORTS[c])}</div></div><div class="service-stack">'
         f'<span class="service {statecls}"><i></i>ATS {state.lower()}</span>{alert_html(f)}</div></div>'
@@ -1824,7 +1827,11 @@ button:focus-visible,summary:focus-visible,a:focus-visible,select:focus-visible{
 .service{font-size:.68rem;white-space:nowrap;font-weight:600;border:1px solid #58716f44;background:#ffffff75;border-radius:7px;padding:1px 5px;color:#344a49}
 .service i{display:inline-block;width:6px;height:6px;margin-right:4px;border-radius:50%;background:#697c79}
 .service.open i{background:#24724f}.service.closed i{background:#99343d}.service.unsure i{background:#927125}
-.weather{font-size:1.03rem;font-weight:650;font-variant-numeric:tabular-nums;margin:5px 0 2px}.weather b{font-weight:400;color:#73837e}
+.weather{container-type:inline-size;font-size:1.03rem;font-weight:650;font-variant-numeric:tabular-nums;margin:5px 0 2px}.weather b{font-weight:400;color:#73837e}
+.weather>small{display:block;margin-bottom:2px}
+.weather>span{display:block;white-space:nowrap;overflow-x:auto;font-size:clamp(.84rem,9cqi,1.03rem)}
+.card.multi-sky{grid-column:span 2}
+.multi-sky .weather>span{font-size:clamp(.84rem,4.4cqi,1.03rem)}
 .runway,.approaches,.mt{font-size:.79rem;line-height:1.36}.runway small,.approaches small{font-size:.73rem;color:#3c5050}.runway small{margin-left:3px}
 .approaches{display:flex;gap:3px 13px;flex-wrap:wrap;margin-top:2px}.approaches span,.runway span{color:#3a5250}
 .result{font-size:.77rem}.result.ok{color:#145338}.result.no{color:#892a35}.result.maybe{color:#4b5051}.mt{font-size:.72rem;font-weight:650;color:#843c28}
@@ -1983,6 +1990,11 @@ def html_report(
 
     parts = [
         '<!doctype html><html lang="fi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+        ('<link rel="apple-touch-icon" sizes="180x180" href="./meteomaatti-180.png">'
+         '<link rel="icon" type="image/png" sizes="192x192" href="./meteomaatti-192.png">'
+         '<link rel="manifest" href="./meteomaatti.webmanifest">'
+         '<meta name="apple-mobile-web-app-title" content="Meteomaatti">'
+         '<meta name="theme-color" content="#143439">') if hosted else "",
         f'<meta http-equiv="refresh" content="{refresh * 60}">'
         if refresh and refresh != 30 and not hosted
         else "",
@@ -2309,7 +2321,27 @@ self.onmessage = async ({data}) => {
 """
 
 
-def save_live_assets(directory):
+def save_home_screen_assets(directory, page_name):
+    icons = []
+    for size in (180, 192, 512):
+        name = f"meteomaatti-{size}.png"
+        source = Path(__file__).with_name(name)
+        destination = directory / name
+        if source.resolve() != destination.resolve():
+            shutil.copyfile(source, destination)
+        if size != 180:
+            icons.append({"src": "./" + name, "sizes": f"{size}x{size}", "type": "image/png",
+                          "purpose": "any maskable"})
+    start_url = "./" if page_name == "index.html" else "./" + quote(page_name)
+    manifest = {
+        "id": start_url, "name": "Meteomaatti – Suomen lentosää", "short_name": "Meteomaatti",
+        "lang": "fi", "start_url": start_url, "scope": "./", "display": "standalone",
+        "background_color": "#f4f6f3", "theme_color": "#143439", "icons": icons,
+    }
+    save_text(directory / "meteomaatti.webmanifest", json.dumps(manifest, ensure_ascii=False, indent=2), public=True)
+
+
+def save_live_assets(directory, page_name="index.html"):
     source = Path(__file__).read_text(encoding="utf-8")
     version = hashlib.sha256(source.encode()).hexdigest()[:16]
     module = f"lentosaa-{version}.py"
@@ -2320,6 +2352,7 @@ def save_live_assets(directory):
         LIVE_WORKER.replace("__RUNTIME__", PYODIDE_URL).replace("__MODULE__", module),
         public=True,
     )
+    save_home_screen_assets(directory, page_name)
     return worker
 
 
@@ -2781,7 +2814,7 @@ def main():
                 live_seed = None
                 if args.verkkoon:
                     live_seed = weather_seed(now, obs, fc, issues, pib, warnings)
-                    live_seed["worker"] = save_live_assets(args.tulos.parent)
+                    live_seed["worker"] = save_live_assets(args.tulos.parent, args.tulos.name)
                 save_text(
                     args.tulos,
                     html_report(
