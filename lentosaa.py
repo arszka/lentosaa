@@ -30,14 +30,17 @@ from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urljoin
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 UTC = timezone.utc
 DAY = timedelta(days=1)
+# Cover a rolling 24-hour browser view between successive Pages publications.
+OPS_LOOKAHEAD = 2 * DAY
 MAX_METAR_AGE = timedelta(minutes=90)
+MAX_PIB_AGE = timedelta(minutes=90)
 HOUR = timedelta(hours=1)
 HALF_HOUR = timedelta(minutes=30)
 TREND_WINDOW = 8 * HOUR
@@ -138,7 +141,7 @@ class Weather:
         return self.sky == "CAVOK" and self.ceiling == NO_CEILING and self.visibility >= 10000
 
     def worse(self, other: Weather) -> Weather:
-        ceiling = min((self.ceiling, other.ceiling), key=lambda h: (ceiling_score(h), h))
+        ceiling = min((self.ceiling, other.ceiling), key=lambda h: (h == NO_CEILING, h))
         sky = self.sky if self.sky == other.sky else None
         if ceiling == NO_CEILING and not sky:
             labels = {w.sky for w in (self, other) if w.ceiling == ceiling and w.sky and w.sky != "CAVOK"}
@@ -644,7 +647,7 @@ def editions(now, cache):
         cache.update(day=now.date(), entries=entries)
     entries = cache["entries"]
     first = max(item for item in entries if item[0] <= now.date())
-    issues = [first] + [e for e in entries if now.date() < e[0] <= (now + DAY).date()]
+    issues = [first] + [e for e in entries if now.date() < e[0] <= (now + OPS_LOOKAHEAD).date()]
     result, warnings = [], []
     for day, path in issues:
         info = cache.setdefault(path, {})
@@ -701,20 +704,29 @@ class Bulletin:
     supplements: dict[str, list[Rule]] | None = None
 
 
-def bulletin_data(now):
+def bulletin_data(now, public_copy=None):
     source = fetch(PIB).decode("windows-1252", errors="replace")
+    bulletin = parse_bulletin(source, now)
+    if public_copy is not None:
+        save_text(public_copy, source, public=True)
+    return bulletin
+
+
+def parse_bulletin(source, now, *, allow_stale=False):
     page = Tables()
     page.feed(source)
-    flattened = " ".join(
-        " ".join(re.sub(r"<[^>]*>", " ", source).replace("&nbsp;", " ").split()).upper().split()
-    )
+    flattened = " ".join(re.sub(r"<[^>]*>", " ", source).replace("&nbsp;", " ").upper().split())
     valid = re.search(r"VALIDITY\s*\(UTC\)\s*:\s*(" + STAMP + r")\s*-\s*(" + STAMP + ")", flattened)
-    if not valid:
+    if not valid or "XEFIN_IFR_LONG" not in flattened or "SERVICE TYPE: FULL" not in flattened:
         raise SourceError("PIB:n voimassaoloa ei voitu tarkistaa")
+    if "END OF PIB" not in flattened:
+        raise SourceError("PIB:n loppumerkintä puuttuu")
     published, expires = map(ais_time, valid.groups())
-    if not (published <= now < published + timedelta(minutes=90)) or expires < now + DAY:
-        raise SourceError("PIB ei ole riittävän tuore tai ei kata koko tulevaa vuorokautta")
+    if not (published <= now < expires) or (not allow_stale and now >= published + MAX_PIB_AGE):
+        raise SourceError("Fintrafficin PIB:n julkaisuaika tai voimassaolo ei kelpaa")
     present = {s[:4] for s in page.sections if re.match(r"^EF[A-Z]{2}\s+-", s)}
+    if not present.intersection(AIRPORTS):
+        raise SourceError("PIB:n kenttäosioita ei tunnistettu")
     problems = set(AIRPORTS) - present
     notes = {c: [] for c in AIRPORTS}
     for section, cells in page.rows:
@@ -730,16 +742,22 @@ def bulletin_data(now):
             text,
         )
         if not match:
-            if re.search(r"\b(?:TWR|ATS|AD CLSD|ILS|RWY|AERODROME CLOSED)\b", text) and not text.startswith(
+            if re.search(r"\b(?:TWR|ATS|AFIS|AD CLSD|ILS|LOC|GP|RNP|GNSS|RWY|AERODROME CLOSED)\b", text) and not text.startswith(
                 "NO INFO"
             ):
                 problems.add(code)
             continue
-        begin = ais_time(match[1])
-        end = datetime.max.replace(tzinfo=UTC) if match[2] == "PERM" else ais_time(match[2])
+        try:
+            begin = ais_time(match[1])
+            end = datetime.max.replace(tzinfo=UTC) if match[2] == "PERM" else ais_time(match[2])
+            if end <= begin:
+                raise ValueError("NOTAMin aikaväli on virheellinen")
+        except ValueError:
+            problems.add(code)
+            continue
         if begin < now + DAY and end > now:
             notes[code].append(Notice(match[3], text[: match.start()].strip(), begin, end, match[4] or ""))
-    return Bulletin(published, expires, notes, problems)
+    return Bulletin(published, min(expires, now + DAY), notes, problems)
 
 
 def midnight(day):
@@ -861,8 +879,8 @@ def supplement_data(now):
             for d, m, y in re.findall(rf"\b(\d{{1,2}})\s+({MON})\s+(\d{{4}})\b", validity)
         ]
         begin = dates[0] if dates else now
-        end = dates[-1] + DAY if len(dates) > 1 else now + DAY
-        if begin >= now + DAY or end <= now:
+        end = dates[-1] + DAY if len(dates) > 1 else now + OPS_LOOKAHEAD
+        if begin >= now + OPS_LOOKAHEAD or end <= now:
             continue
         kinds = []
         if re.search(r"\b(?:ILS|LOC)\b", subject):
@@ -875,27 +893,78 @@ def supplement_data(now):
     return result
 
 
+ILS_SUBJECT = r"(?:ILS|LOC|GP|G/S|GS|GLIDE ?(?:PATH|SLOPE)|LOCALI[ZS]ER)"
+RNP_SUBJECT = r"(?:RNP|RNAV\s*\(\s*GNSS\s*\))"
+OUTAGE = r"(?:U/S|UNSERVICEABLE|INOP(?:ERATIVE)?|NOT (?:AVBL|AVAILABLE|USABLE|AUTHORI[ZS]ED)|UNAVAILABLE|SUSPENDED|WITHDRAWN|CLSD|CLOSED|OUT OF (?:SERVICE|USE))"
+RUNWAY_LIST = r"\d{2}[LRC]?(?:\s*(?:/|,|\bAND\b)\s*\d{2}[LRC]?)*"
+IMPORTANT_NOTICE = re.compile(
+    r"\b(?:ILS|LOC|GP|RNP|RNAV|GNSS|GPS|DME|VOR|NDB|RWY|RUNWAY|TWY|LIGHTS?|LGT|ALS|"
+    r"PAPI|RVR|RFFS|RESCUE|FUEL|OBST|CRANES?|TWR|AFIS|AERODROME|AD CLSD)\b"
+)
+
+
+def procedure_rules(n, day_list):
+    """Only a simple, explicit outage can take a particular procedure out of service."""
+    restrictions = []
+    for kind, subject in (("aid", ILS_SUBJECT), ("rnp", RNP_SUBJECT)):
+        if not re.search(r"\b" + subject + r"\b", n.text):
+            continue
+        if not re.search(OUTAGE + r"|\b(?:ON TEST|DEGRADED|LIMITED|DOWNGRADED|UNRELIABLE)\b", n.text):
+            continue
+        # Scope the outage to its own statement, never to another runway in the notice.
+        for clause in re.split(r"[.;\n]+", n.text):
+            if not re.search(r"\b" + subject + r"\b", clause):
+                continue
+            groups = re.findall(r"\bRWY\s*(" + RUNWAY_LIST + r")\b", clause)
+            targets = tuple(re.findall(r"\d{2}[LRC]?", " ".join(groups)))
+            runway = r"(?:\s+RWY\s*" + RUNWAY_LIST + r")?"
+            device = (r"\s*(?:RWY\s*" + RUNWAY_LIST + r"\s+)?" + subject
+                      + r"(?:/DME)?(?:\s+(?:APCH|APPROACH|PROC|PROCEDURE))?" + runway + r"\s+(?:IS\s+)?")
+            if re.fullmatch(device + r"(?:AVBL|AVAILABLE|OPERATIONAL|IN SERVICE)\s*", clause):
+                continue
+            declared = re.fullmatch(device + OUTAGE + runway
+                                    + r"(?:\s+DUE TO (?:MAINT(?:ENANCE)?|TECHNICAL FAULT))?\s*", clause)
+            # Exceptions or restrictions qualified elsewhere in the message require review.
+            if re.search(r"\b(?:EXC|EXCEPT|PPR|O/R|EXCLUDING|DURING|ONLY|CAT)\b", n.text):
+                declared = False
+            restrictions.append((kind, kind + "_out" if declared else kind, targets))
+    rules = []
+    if not restrictions:
+        return []
+    for day in day_list:
+        try:
+            match = schedule_for(n.times or "H24", day)
+            if not match:
+                continue
+            intervals = match[1]
+            timed = True
+        except ValueError:
+            intervals = [(midnight(day), midnight(day) + DAY)]
+            timed = False
+        for left, right in intervals:
+            begin, end = max(n.start, left), min(n.end, right)
+            if begin < end:
+                rules.extend(Rule(status if timed else check, begin, end, (), 0, n.ref, targets)
+                             for check, status, targets in restrictions)
+    return rules
+
+
 def note_rules(code, notes, now):
     rules = []
     days = [(now - DAY).date(), now.date(), (now + DAY).date()]
     for n in notes:
         t = n.text
+        rules.extend(procedure_rules(n, days))
         head = re.search(
             r"\b(?:TWR(?:/APP)?|APP/TWR|AFIS|ATS|AD)\s+(?:OPR HR|OPERATING HOURS|HR OF SER)\b", t
         )
         closure = re.search(
-            r"\b(AD|AERODROME|AIRPORT|TWR(?:/APP)?|ATS)\s+(?:IS\s+)?(?:CLSD|CLOSED|NOT AVBL)\b", t
+            r"\b(AD|AERODROME|AIRPORT|TWR(?:/APP)?|APP/TWR|AFIS|ATS)\s+(?:IS\s+)?(?:CLSD|CLOSED|NOT AVBL)\b", t
         )
         rwy = re.search(
-            r"\bRWY\s*((?:\d{2}[LRC]?(?:\s*[/,]\s*|\s+AND\s+)?)+)\s+(?:IS\s+)?(?:CLSD|CLOSED|NOT AVBL)\b", t
+            r"\bRWY\s*(" + RUNWAY_LIST + r")\s+(?:(?:IS|ARE)\s+)?(?:CLSD|CLOSED|NOT AVBL)\b", t
         )
-        outage = re.search(
-            r"\b(?:U/S|UNSERVICEABLE|NOT (?:AVBL|AVAILABLE|USABLE)|UNAVAILABLE|SUSPENDED|WITHDRAWN|ON TEST)\b",
-            t,
-        )
-        aid_problem = outage and re.search(r"\b(?:ILS|LOC|GP|GLIDE ?PATH|LOCALI[ZS]ER)\b", t)
-        rnp_problem = outage and re.search(r"\bRNP\b", t)
-        if not (head or closure or rwy or aid_problem or rnp_problem):
+        if not (head or closure or rwy):
             # Unrecognised operating-hours notices are never interpreted as an all-clear.
             if re.search(r"\b(?:TWR|ATS|AD)\b.{0,30}\b(?:HOURS|OPR HR|CLSD|CLOSED)\b", t):
                 rules.append(Rule("unknown", n.start, n.end, (), 9, n.ref))
@@ -904,10 +973,9 @@ def note_rules(code, notes, now):
         kind = "hours" if head else "closed"
         if not head and closure and closure[1] in {"AD", "AERODROME", "AIRPORT"}:
             kind = "ad_closed"
-        if kind != "ad_closed" and (rwy or aid_problem or rnp_problem):
-            kind = "runway" if rwy else "aid" if aid_problem else "rnp"
-            ids = rwy[1] if rwy else " ".join(re.findall(r"RWY\s*((?:\d{2}[LRC]?(?:/\d{2}[LRC]?)*)+)", t))
-            targets = tuple(re.findall(r"\d{2}[LRC]?", ids))
+        if kind != "ad_closed" and rwy:
+            kind = "runway"
+            targets = tuple(re.findall(r"\d{2}[LRC]?", rwy[1]))
         if head and n.times:
             rules.append(Rule("unknown", n.start, n.end, (), 9, n.ref))
             continue
@@ -957,24 +1025,25 @@ def note_rules(code, notes, now):
                             else kind
                         )
                         rules.append(Rule(result_kind, a, b, (), priority, n.ref, targets))
-                        if kind == "aid" and rnp_problem:
-                            rules.append(Rule("rnp", a, b, (), priority, n.ref, targets))
     return rules
 
 
 def airport_state(info, rules, when, reliable):
-    if not reliable or info is None:
+    if not reliable:
         return "Tarkista"
     active = [r for r in rules if r.start <= when < r.end]
     if any(r.kind in {"closed", "ad_closed"} for r in active):
         return "Kiinni"
     if any(r.kind == "unknown" for r in active):
         return "Tarkista"
-    closed = {end for r in active if r.kind == "runway" for end in (r.targets or info.bearings)}
-    unclear = {end for r in active if r.kind == "runway_check" for end in (r.targets or info.bearings)}
-    if set(info.bearings) <= closed:
+    runways = set(info.bearings) if info else set()
+    closed = {end for r in active if r.kind == "runway" for end in (r.targets or runways)}
+    unclear = {end for r in active if r.kind == "runway_check" for end in (r.targets or runways)}
+    if runways and runways <= closed:
         return "Kiinni"
-    if set(info.bearings) <= closed | unclear:
+    if runways and runways <= closed | unclear:
+        return "Tarkista"
+    if not runways and any(r.kind in {"runway", "runway_check"} for r in active):
         return "Tarkista"
     hrs = [r for r in active if r.kind in ("hours", "extra")]
     if hrs:
@@ -985,7 +1054,7 @@ def airport_state(info, rules, when, reliable):
             if r.priority == priority
         }
         return ("Auki" if True in statuses else "Kiinni") if len(statuses) == 1 else "Tarkista"
-    return "Auki" if re.fullmatch(r"(?:TWR:\s*)?H24", info.hours or "") else "Tarkista"
+    return "Auki" if info and re.fullmatch(r"(?:TWR:\s*)?H24", info.hours or "") else "Tarkista"
 
 
 @dataclass(frozen=True)
@@ -1103,12 +1172,12 @@ def parse_wind(raw):
     return Wind(direction, speed, m[0] + (" " + sector[0] if sector else ""), gust)
 
 
-def limit_status(w, limits):
+def limit_status(w, limits, *, observation_confirmed=True):
     if limits is None:
         return "–"
     if 0 <= w.ceiling < limits[0] or 0 <= w.visibility < limits[1]:
         return "EI"
-    return "OK" if w.known else "?"
+    return "OK" if w.known and observation_confirmed else "?"
 
 
 def component_text(value):
@@ -1120,15 +1189,17 @@ def component_text(value):
     return ("MT " if value < 0 else "VT ") + amount + " kt"
 
 
-def procedure_status(weather, limits, closed, uncertain):
-    if limits is None:
-        return "–"
+def procedure_status(weather_status, closed, uncertain, outage=False):
+    if weather_status == "–":
+        return weather_status
     if closed:
         return "Suljettu"
-    return "Tarkista" if uncertain else limit_status(weather, limits)
+    if outage:
+        return "Ei käytössä"
+    return "Tarkista" if uncertain else weather_status
 
 
-def approaches(code, info, rules, now, w, wind, *, weather_only=False):
+def approaches(code, info, rules, now, w, wind, *, weather_only=False, observation_confirmed=True):
     rows = []
     weather_only = weather_only or info is None
     # The user's runway-specific RNP limits remain usable without AIP geometry.
@@ -1136,25 +1207,34 @@ def approaches(code, info, rules, now, w, wind, *, weather_only=False):
     bearings = info.bearings if info else dict.fromkeys(RNP[code])
     blocks = defaultdict(set)
     for rule in rules:
-        if rule.kind in {"ad_closed", "runway", "runway_check", "aid", "rnp"} and rule.start <= now < rule.end:
-            blocks[rule.kind].update(rule.targets or bearings)
+        if rule.kind in {"ad_closed", "runway", "runway_check", "aid", "rnp", "aid_out", "rnp_out"} and rule.start <= now < rule.end:
+            kind = rule.kind
+            if not rule.targets:
+                # With several procedures an unnamed outage cannot identify the affected runway.
+                if kind == "aid_out" and (info is None or len(info.ils) != 1):
+                    kind = "aid"
+                elif kind == "rnp_out" and len(RNP[code]) != 1:
+                    kind = "rnp"
+            blocks[kind].update(rule.targets or bearings)
     for end, bearing in bearings.items():
         closed = end in blocks["ad_closed"] or end in blocks["runway"]
         unclear = end in blocks["runway_check"]
         installed = end in info.ils if info else None
         ils_limit = ILS_LIMIT if installed else None
         limits = RNP[code].get(end)
+        ils_weather = limit_status(w, ils_limit, observation_confirmed=observation_confirmed)
+        rnp_weather = limit_status(w, limits, observation_confirmed=observation_confirmed)
         rows.append(
             {
                 "rwy": end,
                 "course": bearing,
                 "component": wind.component(bearing) if wind and bearing is not None else None,
                 "installed": installed,
-                "ils": procedure_status(w, ils_limit, closed, unclear or end in blocks["aid"]),
-                "ils_weather": limit_status(w, ils_limit),
+                "ils": procedure_status(ils_weather, closed, unclear or end in blocks["aid"], end in blocks["aid_out"]),
+                "ils_weather": ils_weather,
                 "limits": limits,
-                "rnp": procedure_status(w, limits, closed, unclear or end in blocks["rnp"]),
-                "rnp_weather": limit_status(w, limits),
+                "rnp": procedure_status(rnp_weather, closed, unclear or end in blocks["rnp"], end in blocks["rnp_out"]),
+                "rnp_weather": rnp_weather,
                 "closed": closed,
                 "uncertain": unclear,
                 "ils_check": end in blocks["aid"],
@@ -1184,9 +1264,9 @@ def approaches(code, info, rules, now, w, wind, *, weather_only=False):
     elif wind:
         wind_label = "Tyyni" if not wind.effective_speed else "Vaihteleva"
     aids = [r for r in rows if r["installed"]]
-    available = [r for r in aids if not (r["closed"] or r["uncertain"] or r["ils_check"])]
+    available = [r for r in aids if not (r["closed"] or r["uncertain"] or r["ils_check"] or r["ils"] == "Ei käytössä")]
     if weather_only and not available:
-        available = [r for r in aids if not r["closed"]]
+        available = [r for r in aids if not r["closed"] and not r["ils_check"] and r["ils"] != "Ei käytössä"]
     if available:
         preferred = max(available, key=lambda r: r["component"] if r["component"] is not None else -10000)
         ils_status = preferred["ils_weather"] if weather_only else preferred["ils"]
@@ -1196,14 +1276,16 @@ def approaches(code, info, rules, now, w, wind, *, weather_only=False):
             else preferred["rwy"] + " +" + str(len(available) - 1)
         )
     else:
-        ils_status = (
-            ("Tarkista" if any(r["ils"] == "Tarkista" for r in aids) else "Suljettu") if aids else "Ei ILS:ää"
-        )
+        statuses = {r["ils"] for r in aids}
+        ils_status = ("Ei ILS:ää" if not aids else "Tarkista" if "Tarkista" in statuses
+                      else "Ei käytössä" if "Ei käytössä" in statuses else "Suljettu")
         ils_rwy = "/".join(r["rwy"] for r in aids)
     if info is None:
-        ils_status = limit_status(w, ILS_LIMIT)
+        ils_status = limit_status(w, ILS_LIMIT, observation_confirmed=observation_confirmed)
         if blocks["ad_closed"]:
             ils_status = "Suljettu"
+        elif blocks["aid_out"] or blocks["aid"] or blocks["runway"] or blocks["runway_check"]:
+            ils_status = "Tarkista"
     tails = defaultdict(list)
     for r in aids:
         if r["component"] is not None and r["component"] < -1e-7:
@@ -1212,7 +1294,9 @@ def approaches(code, info, rules, now, w, wind, *, weather_only=False):
     if aids and (wind is None or wind.direction is None and wind.effective_speed):
         tail = "ILS-myötätuuli ?"
     applicable = favored or open_rows
-    rnp_key = "rnp_weather" if weather_only else "rnp"
+    rnp_key = "rnp_assessed"
+    for r in rows:
+        r[rnp_key] = r["rnp_weather"] if weather_only and not r["rnp_check"] and r["rnp"] == "Tarkista" else r["rnp"]
     statuses = {r[rnp_key] for r in applicable}
     rnp = next(iter(statuses)) if len(statuses) == 1 else "RWY-kohtainen" if statuses else "–"
     if not applicable:
@@ -1259,6 +1343,9 @@ class Assessment:
     trend: tuple[ColorStep, ...]
     comparison_taf: Forecast | None
     alerts: tuple[str, ...]
+    headline: Weather
+    forecast_limits: tuple
+    reevaluate_at: datetime
 
 
 def forecast_alerts(obs, forecast):
@@ -1280,14 +1367,34 @@ def assess_weather(now, obs, forecasts, segments):
     observation = obs.weather if obs else MISSING
     # Include a new forecast condition starting exactly at +1 h. An expiry
     # exactly at the endpoint still covers the full preceding hour.
-    near = [
-        s.weather
+    window = [
+        s
         for s in segments
         if s.start < now + HOUR or (s.start == now + HOUR and s.forecast and not s.forecast.problem)
     ]
+    near = [s.weather for s in window]
     worst = observation
     for weather in near:
         worst = worst.worse(weather)
+    # Show each known minimum even when an observation/forecast element is missing.
+    # Keep the stricter coverage test above for scoring and the ATS-open shortlist.
+    available = [observation, *near]
+    clouds = [w for w in available if w.ceiling >= 0]
+    lowest = min(clouds, key=lambda w: (w.ceiling == NO_CEILING, w.ceiling), default=MISSING)
+    visibility = min((w.visibility for w in available if w.visibility >= 0), default=UNKNOWN)
+    sky = lowest.sky
+    if sky == "CAVOK" and (visibility < 10000 or any(w.sky != "CAVOK" for w in clouds)):
+        sky = next((w.sky for w in clouds if w.sky and w.sky != "CAVOK"), None)
+    headline = Weather(lowest.ceiling, visibility, sky)
+    limits = []
+    for key, label in (("ceiling", "Pilvikatto"), ("visibility", "Näkyvyys")):
+        value = getattr(headline, key)
+        if value < 0 or value == getattr(observation, key):
+            continue
+        start = next((s.start for s in window if s.forecast and not s.forecast.problem
+                      and getattr(s.weather, key) == value), None)
+        if start is not None:
+            limits.append((label, start))
     # Red can already be certain when the other source or element is missing.
     red = any(category(w) == 0 for w in (observation, *near))
     color = 0 if red else category(worst)
@@ -1301,6 +1408,7 @@ def assess_weather(now, obs, forecasts, segments):
         if not steps or level != steps[-1].color:
             steps.append(ColorStep(s.start, level))
     reference = forecast_at(forecasts, obs.at) if obs else None
+    boundaries = [t for s in segments for t in (s.start, s.start - HOUR) if t > now]
     return Assessment(
         worst,
         color,
@@ -1308,6 +1416,9 @@ def assess_weather(now, obs, forecasts, segments):
         tuple(steps),
         reference,
         forecast_alerts(obs, reference),
+        headline,
+        tuple(limits),
+        min(boundaries, default=now + DAY),
     )
 
 
@@ -1392,9 +1503,10 @@ def build_report(now, observations, forecasts, issues, bulletin, *, check_runway
             # Keep supersession boundaries: an unverified replacement must block an older TAF.
             confirmed = confirmed_tafs.get(c, ())
             fc = [f if f in confirmed else replace(f, problem="TAF vahvistamatta") for f in records]
-        approach = approaches(c, info, rules, now, w, wind, weather_only=check_runways or hrs[0].value == "Tarkista")
         segments = timeline(fc, now, now + DAY)
         assessment = assess_weather(now, obs if fresh else None, fc, segments)
+        approach = approaches(c, info, rules, now, assessment.headline, wind,
+                              weather_only=check_runways or hrs[0].value == "Tarkista", observation_confirmed=w.known)
         wind_periods = taf_wind_periods(c, fc, issues, now, now + DAY)
         fields[c] = Field(c, obs, fresh, w, records, segments, hrs, rules, info, approach, assessment, wind_periods)
     return fields, weather_leads(fields, now, True), weather_leads(fields, now, False)
@@ -1453,7 +1565,7 @@ def weather_text(w):
 
 
 def text_status(status):
-    k = {"OK": "ok", "EI": "no", "Estynyt": "no", "Suljettu": "no"}.get(status, "maybe")
+    k = {"OK": "ok", "EI": "no", "Estynyt": "no", "Suljettu": "no", "Ei käytössä": "no"}.get(status, "maybe")
     label = "Säätieto puuttuu" if status == "?" else status
     return f'<b class="result {k}">{escape(label)}</b>'
 
@@ -1564,6 +1676,15 @@ def airport_details(f, now, bulletin):
             + (f" · {escape(', '.join(refs))}" if refs else "")
             + "</p>"
         )
+        notices = [n for n in bulletin.notices.get(c, ()) if n.start < now + DAY and n.end > now]
+        if notices:
+            out.append("<h3>Kentän NOTAMit · 24 h</h3>")
+            for n in sorted(notices, key=lambda n: (not IMPORTANT_NOTICE.search(n.text), n.start, n.ref)):
+                until = time_tag(n.end, "short") if n.end.year < 9999 else "PERM"
+                out.append('<div class="notam-item"><b>' + escape(n.ref) + "</b> · "
+                           + time_tag(n.start, "short") + "–" + until
+                           + (" · D) " + escape(n.times) + " UTC" if n.times else "")
+                           + "<p>" + escape(n.text) + "</p></div>")
     if c == "EFPO" and "AIP SUP 109/2026" in refs:
         out.append('<p><a href="' + PORI_SUP + '">Porin 17/35 suljettu · SUP 109/2026</a></p>')
     out.append(
@@ -1577,13 +1698,12 @@ def airport_details(f, now, bulletin):
         course = "–" if row["course"] is None else f"{row['course']:.2f}°"
         ils_cell, rnp_cell = row["ils"], row["rnp"]
         if f.approach["weather_only"] and not row["closed"]:
-            ils_cell, rnp_cell = row["ils_weather"], row["rnp_weather"]
+            if row["uncertain"] and not row["ils_check"] and ils_cell == "Tarkista":
+                ils_cell = row["ils_weather"] + " · tarkista kiitotie"
+            if row["uncertain"] and not row["rnp_check"] and rnp_cell == "Tarkista":
+                rnp_cell = row["rnp_weather"] + " · tarkista kiitotie"
             if row["installed"] is None:
                 ils_cell = "Laite vahvistamatta"
-            if row["ils_check"] and row["installed"] is not False:
-                ils_cell += " · tarkista rajoitus"
-            if row["rnp_check"] and lim:
-                rnp_cell += " · tarkista rajoitus"
         out.append(
             f"<tr><td>{row['rwy']}{label}</td><td>{course}</td>"
             f"<td>{escape(component_text(row['component']))}</td><td>{escape(ils_cell)}</td>"
@@ -1594,7 +1714,7 @@ def airport_details(f, now, bulletin):
     if f.wx.known and a.taf_complete:
         out.append(
             f"<p>METARin ja seuraavan tunnin TAFin heikoimmat arvot · "
-            f"{escape(weather_text(a.first_hour))}</p>"
+            f"{escape(weather_text(a.headline))}</p>"
         )
     else:
         out.append("<p>Tunnin vertailuun tarvitaan tuore METAR ja koko tunnin kattavat TAF-tiedot.</p>")
@@ -1674,6 +1794,17 @@ def card_html(f, now, bulletin):
         ats_note += '<div class="mt">Julkaistu sulku · RWY ' + escape(a["closed_runways"]) + '</div>'
     if a["weather_only"] and a["checks"]:
         ats_note += '<div class="mt">Tarkista rajoitukset · ' + escape(", ".join(a["checks"])) + '</div>'
+    notices = bulletin.notices.get(c, ()) if bulletin else ()
+    restrictions = {r.ref for r in f.rules if r.kind not in {"hours", "extra"} and r.start <= now < r.end}
+    for n in notices:
+        if n.ref in restrictions:
+            ats_note += '<div class="mt">NOTAM ' + escape(n.ref) + ' · ' + escape(n.text) + '</div>'
+    other_count = sum(n.ref not in restrictions and IMPORTANT_NOTICE.search(n.text) is not None
+                      and n.start < now + DAY and n.end > now
+                      and not any(r.ref == n.ref and r.kind in {"hours", "extra"} for r in f.rules)
+                      for n in notices)
+    if other_count:
+        ats_note += f'<div class="ats-note">NOTAM · {other_count} muuta tiedotetta 24 h · avaa tiedot</div>'
     tail = f'<div class="mt">{escape(a["tail"])}</div>' if a["tail"] else ""
     coverage = []
     if not f.fresh:
@@ -1698,27 +1829,26 @@ def card_html(f, now, bulletin):
         )
     note = '<div class="coverage">' + " · ".join(coverage) + "</div>" if coverage else ""
     first_hour_note = ""
-    observed_class = category(f.wx)
-    if observed_class is not None and f.assessment.taf_complete and f.assessment.color < observed_class:
-        worst = f.assessment.first_hour
-        limits = []
-        if ceiling_score(worst.ceiling) < ceiling_score(f.wx.ceiling):
-            limits.append(short_height(worst.ceiling))
-        if worst.visibility < f.wx.visibility:
-            limits.append(short_vis(worst.visibility))
-        first_hour_note = '<div class="hour-limit">TAF 1 h · ' + escape(" / ".join(limits)) + "</div>"
+    headline = f.assessment.headline
+    by_time = defaultdict(list)
+    for label, stamp in f.assessment.forecast_limits:
+        by_time[stamp].append(label.lower())
+    for stamp, labels in sorted(by_time.items()):
+        timing = "nyt" if stamp == now else time_tag(stamp) + " alkaen"
+        first_hour_note += '<div class="hour-limit">TAF · ' + " ja ".join(labels) + " · " + timing + "</div>"
     metar_time = ""
     if f.metar:
         minutes_old = int((now - f.metar.at).total_seconds() // 60)
         metar_time = (" " + time_tag(f.metar.at) +
                       f' · <span data-age-at="{f.metar.at.isoformat()}">{minutes_old} min sitten</span>')
-    layers_class = " multi-sky" if f.wx.ceiling == NO_CEILING and " " in (f.wx.sky or "") else ""
+    layers_class = " multi-sky" if headline.ceiling == NO_CEILING and " " in (headline.sky or "") else ""
     return (
         f'<article class="card c{cls}{layers_class}" data-airport="{c}" data-color="{cls}" aria-label="{c}, {CLASS_NAMES[cls]}"{gradient}>'
         f'<div class="card-head"><div><div class="card-id">{station_code(c, True)}</div>'
         f'<div class="airport-name">{escape(AIRPORTS[c])}</div></div><div class="service-stack">'
         f'<span class="service {statecls}"><i></i>ATS {state.lower()}</span>{alert_html(f)}</div></div>'
-        f'<div class="weather"><small>METAR{metar_time}</small> <span>{escape(weather_text(f.wx))}</span></div>{first_hour_note}'
+        f'<div class="weather"><small>METAR{metar_time}</small><small>Heikoin sää · nyt + 1 h</small>'
+        f'<span>{escape(weather_text(headline))}</span></div>{first_hour_note}'
         f'<div class="runway"><span>Tuuli-RWY</span> <b>{escape(a["wind_label"])}</b> <small>{obs_wind}</small></div>'
         f'<div class="approaches"><div><span>ILS{suffix}</span> {text_status(a["ils"])} <small>{escape(ils_note)}</small></div>'
         f"<div><span>RNP{suffix}</span> {text_status(a['rnp'])} <small>{escape(rnp_note)}</small></div></div>{ats_note}{tail}{trend}{note}"
@@ -1842,7 +1972,7 @@ summary::-webkit-details-marker{display:none}.field-detail[open]{z-index:5}
 .plot{overflow-x:auto;scrollbar-width:thin;scrollbar-color:#819994 var(--night)}
 .detail-body{position:relative;max-height:70vh;overflow:auto;background:white;border:1px solid #b6c8c8;border-radius:8px;padding:14px;margin:6px 0}
 .card:has(.field-detail[open]){grid-column:span 2}.detail-body h3{font-size:.92rem;margin:10px 0 5px}.detail-body h3:first-child{margin-top:0}
-.detail-body p,.detail-body pre,.hours-list{font-size:.77rem}.detail-body p{margin:5px 0}.hours-list div{display:flex;gap:5px;justify-content:space-between;padding:3px 0;border-bottom:1px solid #ecefee}
+.detail-body p,.detail-body pre,.hours-list{font-size:.77rem}.detail-body p{margin:5px 0}.notam-item{font-size:.77rem;border-bottom:1px solid #d5dedb;padding:4px 0}.notam-item p{overflow-wrap:anywhere}.hours-list div{display:flex;gap:5px;justify-content:space-between;padding:3px 0;border-bottom:1px solid #ecefee}
 .taf-wind{margin:10px 0;font-size:.79rem}.taf-wind summary{color:#205760;font-weight:650}.wind-period{padding:7px 0;border-bottom:1px solid #e4eaea}.wind-period p{margin:4px 0 1px}.wind-period small{display:block;color:#344d45}.track-scope{font-size:.77rem;margin:6px 0;color:#d9e8e4}
 .table-wrap{overflow:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:.73rem;text-align:left}th,td{padding:3px 5px;border-bottom:1px solid #e4eaea}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:7px;background:#edf2f2;border-radius:5px;margin:3px 0}
@@ -2019,14 +2149,15 @@ def html_report(
             )
         parts.append(
             '<div class="live-strip" id="live-controls">'
-            '<a class="refresh-weather" id="refresh-weather" href="?paivita=1" hidden>Hae uusimmat säät nyt</a>'
+            '<a class="refresh-weather" id="refresh-weather" href="?paivita=1" hidden>Päivitä sää ja ATS</a>'
             '<div><span id="live-status" role="status" aria-atomic="true">Näytössä GitHubissa julkaistu sääarvio.</span> '
             + ats_label + ' <time id="ops-stamp" data-fmt="short" datetime="' + stamp + '">'
             + utc(stamp).astimezone(LOCAL).strftime("%d.%m. %H.%M") + '</time> · '
+            '<span id="pib-time">PIB · ' + (time_tag(bulletin.issued, "short") if bulletin else "puuttuu") + '</span> · '
             '<a href="https://www.ilmailusaa.fi/weather-flightpath.html?location">Ilmatieteen laitos</a> · '
             '<a href="https://api.met.no/weatherapi/tafmetar/1.0/documentation">MET Norway</a> '
             '(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). '
-            '</div><details id="live-messages" hidden><summary>Viimeisimmät sanomat kentittäin</summary>'
+            '</div><span id="pib-fetch-status"></span><details id="live-messages" hidden><summary>Viimeisimmät sanomat kentittäin</summary>'
             '<div id="live-raw"></div></details></div>'
         )
     stale_help = "Tarkista julkaisun päivitysaika." if hosted or live_view else "Hae uudet säät ajamalla lentosaa.py."
@@ -2074,14 +2205,14 @@ def html_report(
         "<details><summary>Rajojen, palveluaikojen ja lähteiden tiedot</summary>",
         "<p>Luokan määrää huonompi säätekijä. Punainen ≤ 100 ft tai ≤ 549 m. Oranssi ≤ 200 ft tai ≤ 1 049 m, kun punainen raja ei täyty. "
         "Keltainen 300 ft ja näkyvyys ≥ 1 050 m. Vihreä ≥ 400 ft ja ≥ 1 050 m.</p>",
-        "<p>Kortin vasen reuna, suodatus ja parhaiden avointen kenttien vertailu käyttävät tuoretta METARia ja TAFin heikoimpia arvoja nykyhetkestä tunnin päähän. "
+        "<p>Kortin pääluku näyttää erikseen alimman tiedossa olevan pilvikaton ja lyhimmän näkyvyyden. Kortin vasen reuna, suodatus ja parhaiden avointen kenttien vertailu käyttävät tuoretta METARia ja TAFin heikoimpia arvoja nykyhetkestä tunnin päähän. "
         "Puutteellinen tunti näkyy harmaana, paitsi jos punainen raja on jo todettu. Liukuväri näyttää TAFin peräkkäiset luokat todellisten muutosaikojen kohdalla. "
-        "Viivoitettu neliö merkitsee ennustetiedon loppua ja täytetty neliö sen alkua. METARin ja TAFin ero yksin ei anna muutokselle kellonaikaa.</p>",
+        "Viivoitettu neliö merkitsee ennustetiedon loppua ja täytetty neliö sen alkua. Kortin TAF-merkintä kertoo, milloin määräävä ennustearvo alkaa. Nyt voimassa oleva arvo merkitään sanalla ”nyt”.</p>",
         "<p>Huutomerkki vertaa tuoretta METARia havaintohetkellä voimassa olleeseen, siihen mennessä annettuun TAFiin. Havaittua pilvikattoa tai pystynäkyvyyttä (≤ 500 ft) "
         "verrataan ennustettuun pilvikattoon ja vallitsevaa näkyvyyttä (≤ 1 500 m) ennustettuun näkyvyyteen. Yksikin ennusteen alittava tekijä riittää. "
         "Suuntakohtainen näkyvyys ja kiitotienäkyvyys (RVR) käsitellään erillään huutomerkin vertailusta.</p>",
-        "<p>ILS- ja RNP-rivit kuvaavat METAR-havaintoa. ILS-säärajat ovat 200 ft ja 550 m. ILS-suunnat haetaan AIP:stä. Kun laitetieto puuttuu, kortti kertoo yleisten ILS-säärajojen täyttymisen ja merkitsee laitteen vahvistamattomaksi. RNP tarkistetaan tuulen suosiman suunnan omilla korkeuden ja näkyvyyden rajoillasi. "
-        "Jokaisen suunnan arvot löytyvät kenttäkortin aukioloriviltä. Näkyvyydeksi otetaan pienin METARissa ilmoitettu vallitseva tai suunnittainen näkyvyys. "
+        "<p>ILS- ja RNP-rivit käyttävät samoja saatavilla olevia heikoimpia sääarvoja kuin kortin pääluku. Pilvikatto ja näkyvyys voivat perustua eri sanomiin ja ajankohtiin. ILS-säärajat ovat 200 ft ja 550 m. ILS-suunnat haetaan AIP:stä. Kun laitetieto puuttuu, kortti kertoo yleisten ILS-säärajojen täyttymisen ja merkitsee laitteen vahvistamattomaksi. RNP tarkistetaan tuulen suosiman suunnan omilla korkeuden ja näkyvyyden rajoillasi. "
+        "Jokaisen suunnan arvot löytyvät kenttäkortin aukioloriviltä. METARista huomioidaan sekä vallitseva että suunnittainen näkyvyys. "
         "Lentotoiminnassa käytettävät menetelmäminimit, RVR ja käytössä oleva kiitotie tarkistetaan IAC:sta, NOTAMeista sekä ATIS/ATC:ltä.</p>",
         "<p>Laskentatuuli on perustuuli + puolet sen ylittävästä puuskasta. Sääntö koskee METARia ja TAFia. "
         "Vasta- ja myötätuulikomponentit lasketaan AIP:n kiitotien tosisuunnan mukaan. Kentän TAF-tuulijaksoissa näkyvät myös BECMG-siirtymän ja tilapäisten ryhmien tuulivaihtoehdot. "
@@ -2138,7 +2269,7 @@ def weather_version(observations, forecasts):
     return hashlib.sha256(json_data(latest).encode()).hexdigest()
 
 
-def weather_seed(now, obs, forecasts, issues, bulletin, warnings):
+def weather_seed(now, obs, forecasts, issues, bulletin, warnings, *, operations_until=None):
     rows = [["M", c, o.at.isoformat(), "", "", o.raw] for c, o in obs.items()]
     for code, records in forecasts.items():
         rows.extend(
@@ -2148,8 +2279,14 @@ def weather_seed(now, obs, forecasts, issues, bulletin, warnings):
         r"([\w.-]+/[\w.-]+)/\.github/workflows/([^/@]+\.ya?ml)@.+",
         os.environ.get("GITHUB_WORKFLOW_REF", ""),
     )
+    config = Path(__file__).with_name("pib-url.txt")
+    relay = config.read_text(encoding="utf-8-sig").strip() if config.is_file() else ""
+    if relay and not re.fullmatch(r"https://[A-Za-z0-9.-]+\.workers\.dev(?:/pib)?/?", relay):
+        raise ValueError("pib-url.txt: odotetaan Workerin https://…workers.dev-osoitetta")
     return {
         "published": now.isoformat(),
+        "operationsUntil": (operations_until or now + DAY).isoformat(),
+        "pibUrl": urljoin(relay, "/pib") if relay else "",
         "workflowUrl": f"https://github.com/{workflow[1]}/actions/workflows/{quote(workflow[2])}" if workflow else None,
         "weatherVersion": weather_version(obs, forecasts),
         "airports": list(AIRPORTS),
@@ -2174,11 +2311,13 @@ def json_data(value):
     return json.dumps(value, default=serialize, ensure_ascii=False, separators=(",", ":"))
 
 
-def live_operations(seed, now):
+def live_operations(seed, now, latest_pib=None, candidate_pib=None, *, report_choice=False):
     published = utc(seed["published"])
     data = seed["bulletin"]
+    operations_until = utc(seed["operationsUntil"]) if seed.get("operationsUntil") else published + DAY
     if now < published:
-        return [], None, ["Uusi ATS- ja kiitotietojen julkaisu tarvitaan."]
+        early = ([], None, ["ATS-julkaisun aikaleima on tulevaisuudessa. Tarkista laitteen kellonaika."])
+        return (*early, False) if report_choice else early
     issues = [
         (
             utc(stamp),
@@ -2187,20 +2326,11 @@ def live_operations(seed, now):
                 for c, i in airports.items()
             },
         )
-        for stamp, airports in seed["issues"] if now < published + DAY
+        for stamp, airports in seed["issues"] if now < operations_until
     ]
-    stale = now - published > MAX_METAR_AGE or (data and now - utc(data["issued"]) >= MAX_METAR_AGE)
     warnings = []
-    if stale:
-        warnings.append("ATS-aukioloa ei voitu vahvistaa. Tarkista julkaistut kiitotie- ja menetelmärajoitukset.")
-    if not data:
-        return issues, None, warnings
-    notices = {
-        c: [Notice(n["ref"], n["text"], utc(n["start"]), utc(n["end"]), n["times"]) for n in values]
-        for c, values in data["notices"].items()
-    }
     supplements = None
-    if data["supplements"] is not None:
+    if data and data["supplements"] is not None:
         supplements = {
             c: [
                 Rule(
@@ -2216,11 +2346,40 @@ def live_operations(seed, now):
             ]
             for c, rules in data["supplements"].items()
         }
-    # The publisher selected operations/NOTAMs for its own 24-hour window only.
-    end = min(utc(data["end"]), published + DAY)
-    # Old hours cannot confirm ATS. Retain dated restrictions while their stated window applies.
-    unverified = set(AIRPORTS) if stale else set(data["errors"])
-    return issues, Bulletin(utc(data["issued"]), end, notices, unverified, supplements), warnings
+    bulletin = None
+    if data:
+        notes = {
+            c: [Notice(n["ref"], n["text"], utc(n["start"]), utc(n["end"]), n["times"]) for n in items]
+            for c, items in data["notices"].items()
+        }
+        # The older publications selected notices only for their own 24 h horizon.
+        bulletin = Bulletin(utc(data["issued"]), min(utc(data["end"]), published + DAY),
+                            notes, set(data["errors"]), supplements)
+    accepted = False
+    for candidate, source in ((False, latest_pib), (True, candidate_pib)):
+        if not source:
+            continue
+        try:
+            incoming = parse_bulletin(source, now, allow_stale=True)
+            if bulletin is None or incoming.issued >= bulletin.issued:
+                # The eAIP editions and supplements were checked for this horizon.
+                incoming.end = min(incoming.end, operations_until)
+                incoming.supplements = supplements
+                bulletin = incoming
+                accepted = candidate
+        except (SourceError, ValueError):
+            warnings.append("Uuden PIB:n sisältöä tai tuoreutta ei voitu vahvistaa.")
+    if not bulletin:
+        warnings.append("Fintrafficin PIB puuttuu. ATS- ja NOTAM-tiedot vahvistamatta.")
+    elif not bulletin.issued <= now < bulletin.issued + MAX_PIB_AGE or now >= bulletin.end:
+        bulletin.errors = set(AIRPORTS)
+        age = int((now - bulletin.issued).total_seconds() // 60)
+        reason = (f"PIB on {age} min vanha (raja 90 min)." if age >= 90 else
+                  "Julkaistun ATS- ja AIP-aineiston tarkastelujakso ei kata nykyhetkeä.")
+        warnings.append("ATS-aukioloa ei voitu vahvistaa. " + reason)
+    elif bulletin.errors:
+        warnings.append("PIB:n kenttäosio jäi epäselväksi: " + ", ".join(sorted(bulletin.errors)) + ".")
+    return (issues, bulletin, warnings, accepted) if report_choice else (issues, bulletin, warnings)
 
 
 def merged_weather(rows, now):
@@ -2250,7 +2409,7 @@ def merged_weather(rows, now):
     }
 
 
-def browser_report(seed, readings, when, received=None):
+def browser_report(seed, readings, when, received=None, latest_pib=None, candidate_pib=None):
     now = utc(when).replace(microsecond=0)
     obs, forecasts = merged_weather([*seed["rows"], *readings], now)
     checked_obs, checked_fc = (obs, forecasts) if received is None else merged_weather(received, now)
@@ -2260,13 +2419,15 @@ def browser_report(seed, readings, when, received=None):
         if report.at >= target and report.revision == obs[c].revision and "NIL" not in report.raw.split()
     }
     confirmed_tafs = {c: set(reports) for c, reports in checked_fc.items()}
-    issues, bulletin, notices = live_operations(seed, now)
+    issues, bulletin, notices, accepted = live_operations(seed, now, latest_pib, candidate_pib, report_choice=True)
     fields, open_track, all_track = build_report(
         now, obs, forecasts, issues, bulletin, check_runways=bulletin is None,
         confirmed_metars=confirmed_metars, confirmed_tafs=confirmed_tafs,
     )
     notices += [
         ("GitHub-julkaisussa: " + w if w.startswith(("METAR-", "TAF-")) else w) for w in seed["warnings"]
+        if not ((latest_pib or candidate_pib) and bulletin and not bulletin.errors
+                and w.startswith(("Aukioloa ei voitu", "PIB:n kenttä")))
     ]
     page = html_report(now, fields, open_track, all_track, bulletin, notices, live_view=True)
     gaps = {}
@@ -2285,7 +2446,14 @@ def browser_report(seed, readings, when, received=None):
                 reason = "TAF päättynyt"
         gaps[code] = reason
     return json_data({
-        "page": page, "target": target,
+        "page": page, "target": target, "pibIssued": bulletin.issued if bulletin else None,
+        "pibAccepted": accepted,
+        "nextBoundary": min(
+            [f.assessment.reevaluate_at for f in fields.values()]
+            + [p.end for f in fields.values() for p in f.hours if p.end > now]
+            + [t for f in fields.values() for r in f.rules for t in (r.start, r.end) if t > now]
+            + ([bulletin.issued + MAX_PIB_AGE] if bulletin and bulletin.issued + MAX_PIB_AGE > now else [])
+        ),
         "waiting": [c for c in AIRPORTS if c not in confirmed_metars],
         "tafGaps": gaps,
         "weatherVersion": weather_version(obs, forecasts),
@@ -2367,10 +2535,14 @@ LIVE_SCRIPT = r"""
   const controls = byId("live-controls");
   const refreshLink = byId("refresh-weather");
   const metCache = new Map();
+  const relay = seed.pibUrl || "";
+  let latestPib = "", checkedPib = 0, pibFetchFailed = false;
+  let nextBoundary = Infinity;
   let manualOnOpen = new URLSearchParams(location.search).get("paivita") === "1";
   let shownVersion = seed.weatherVersion;
   let worker, workerFailed = false, busy = false, manualQueued = false, lastAttempt = 0, retry = true, timer, readings = [];
   try {
+    latestPib = sessionStorage.getItem("meteomaatti-pib-v1") || "";
     const stored = JSON.parse(sessionStorage.getItem(storageKey));
     if (Array.isArray(stored)) readings = stored;
   } catch { /* Storage is optional. */ }
@@ -2410,6 +2582,24 @@ LIVE_SCRIPT = r"""
       if (!response.ok) throw new Error("Säälähde " + response.status);
       return await read(response);
     } finally { clearTimeout(timeout); }
+  }
+
+  async function refreshPib(manual) {
+    if (!manual && !pibFetchFailed && Date.now() - checkedPib < 5*60000) return null;
+    checkedPib = Date.now();
+    const local = new URL("pib.txt", location.href);
+    const sources = relay ? [relay, local] : [local];
+    for (const url of sources) {
+      try {
+        const body = await request(url, "no-store", async response => {
+          if (url !== relay) return response.text();
+          return new TextDecoder("windows-1252").decode(await response.arrayBuffer());
+        });
+        if (body.length > 4*1024*1024 || !body.includes("XEFIN_IFR_LONG") || !body.includes("END OF PIB")) continue;
+        return {body, viaRelay: url === relay};
+      } catch { /* Try the published bulletin when the relay is unreachable. */ }
+    }
+    return {body: "", viaRelay: false};
   }
 
   // Resolve the month using the coded observation/issue time, including UTC month boundaries.
@@ -2551,7 +2741,7 @@ LIVE_SCRIPT = r"""
     } catch { workerFailed = true; }
   }
 
-  function evaluate(rows, received) {
+  function evaluate(rows, received, candidatePib = "") {
     return new Promise((resolve, reject) => {
       if (!worker || workerFailed) { reject(new Error("Laskentaa ei voitu ladata")); return; }
       const fail = () => {
@@ -2564,7 +2754,7 @@ LIVE_SCRIPT = r"""
         if (data.error) { fail(); return; }
         clearTimeout(limit); resolve(data.result);
       };
-      worker.postMessage(JSON.stringify([seed, rows, new Date().toISOString(), received]));
+      worker.postMessage(JSON.stringify([seed, rows, new Date().toISOString(), received, latestPib, candidatePib]));
     });
   }
 
@@ -2602,8 +2792,12 @@ LIVE_SCRIPT = r"""
     const now = Date.now(), target = expectedCycle(now);
     const nextCycle = target + 31*60000;
     const retryDelay = now-target <= 10*60000 ? 2*60000 : 5*60000;
-    const delay = retry && !document.hidden ? Math.min(nextCycle-now, retryDelay) : nextCycle-now;
-    timer = setTimeout(update, delay);
+    if (document.hidden) {
+      timer = setTimeout(update, Math.max(1000, nextCycle-now));
+      return;
+    }
+    const delay = retry ? Math.min(nextCycle-now, retryDelay) : nextCycle-now;
+    timer = setTimeout(update, Math.max(100, Math.min(delay, nextBoundary-now)));
   }
 
   async function update(manual = false) {
@@ -2625,6 +2819,7 @@ LIVE_SCRIPT = r"""
     let checkedAt, previewTimer, preview;
     try {
       show("Haetaan METAR ja TAF suoraan säälähteistä…");
+      const opsRequest = refreshPib(manual);
       const requests = [...groups.map(codes => fetchGroup(codes)), fetchFinland()];
       const results = await Promise.allSettled(requests.map(async (promise, i) => {
         batches[i] = await promise;
@@ -2652,15 +2847,41 @@ LIVE_SCRIPT = r"""
       try { sessionStorage.setItem(storageKey, JSON.stringify(readings)); } catch {}
       renderMessages([...seed.rows, ...readings]);
       await preview;
+      const incoming = await opsRequest;
       if (received.length) show("Sanomat haettu. Lasketaan kenttien sääarviot…");
-      const result = await evaluate(readings, received);
+      const result = await evaluate(readings, received, incoming?.body);
+      if (incoming) {
+        pibFetchFailed = !result.pibAccepted || (relay && !incoming.viaRelay);
+        if (result.pibAccepted) {
+          latestPib = incoming.body;
+          try { sessionStorage.setItem("meteomaatti-pib-v1", latestPib); } catch {}
+        }
+        let source = "Uutta PIB:tä ei voitu vahvistaa. Näytetään viimeksi saatu tiedote.";
+        if (!result.pibIssued) source = "PIB puuttuu. ATS- ja NOTAM-tiedot vahvistamatta.";
+        else if (result.pibAccepted) {
+          source = incoming.viaRelay ? "PIB haettu Fintrafficilta."
+            : relay ? "Suora PIB-haku epäonnistui. Käytössä GitHub-julkaisun tiedote."
+                    : "PIB GitHub-julkaisusta.";
+        }
+        byId("pib-fetch-status").textContent = source;
+      }
+      nextBoundary = Date.parse(result.nextBoundary) || Infinity;
       render(result.page);
+      const pibTime = byId("pib-time");
+      pibTime.textContent = "PIB · ";
+      if (result.pibIssued) {
+        const time = document.createElement("time");
+        time.dateTime = result.pibIssued;
+        time.dataset.fmt = "short";
+        pibTime.append(time);
+      } else pibTime.append("puuttuu");
       document.body.classList.remove("wx-unavailable");
       const count = seed.airports.length;
       const gaps = Object.entries(result.tafGaps);
       const metars = count-result.waiting.length, tafs = count-gaps.length;
       const failed = results.some(x => x.status === "rejected");
-      retry = failed || result.waiting.length > 0 ||
+      const pibExpired = !result.pibIssued || Date.now()-Date.parse(result.pibIssued) >= 90*60000;
+      retry = failed || pibFetchFailed || pibExpired || result.waiting.length > 0 ||
         gaps.some(([,reason]) => reason !== "TAF NIL" && reason !== "TAF peruttu");
       const status = [];
       if (received.length) {
@@ -2681,6 +2902,7 @@ LIVE_SCRIPT = r"""
       show(status.join(" "), checkedAt, failed || metars < count || tafs < count,
            received.length ? {target:result.target, metars, count} : null);
     } catch {
+      nextBoundary = Infinity;
       retry = true;
       renderMessages([...seed.rows, ...readings]);
       byId("live-messages").open = true;
@@ -2703,7 +2925,8 @@ LIVE_SCRIPT = r"""
   function resume() {
     if (document.hidden) return;
     checkAge();
-    if (Date.now()-lastAttempt >= 60000 || expectedCycle(lastAttempt) !== expectedCycle(Date.now())) void update();
+    const now = Date.now();
+    if (now >= nextBoundary || now-lastAttempt >= 60000 || expectedCycle(lastAttempt) !== expectedCycle(now)) void update();
   }
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("pageshow", resume);
@@ -2728,7 +2951,8 @@ def print_report(now, fields, periods):
         suffix = "-sää" if a["weather_only"] else ""
         ils_runways = a["ils_rwy"] if f.info else "· ILS-laite vahvistamatta"
         print(
-            f"{station_code(f.code)} {color:<12} METAR {f.metar.at.strftime('%H.%M UTC') if f.metar else '—'} · {weather_text(f.wx)}"
+            f"{station_code(f.code)} {color:<12} METAR {f.metar.at.strftime('%H.%M UTC') if f.metar else '—'}"
+            f" · heikoin sää nyt + 1 h: {weather_text(f.assessment.headline)}"
             f" | ATS {f.hours[0].value} | RWY {a['wind_label']} | ILS{suffix} {a['ils']} {ils_runways}"
             f" {a['tail']} | RNP{suffix} {a['rnp']} {a['rnp_rwy']}"
         )
@@ -2780,7 +3004,7 @@ def main():
                     obs_job = pool.submit(cycle_observations, started, args.verkkoon or args.seuraa == 30)
                     taf_job = pool.submit(get_forecasts, started)
                     aip = pool.submit(editions, started, cache)
-                    notices = pool.submit(bulletin_data, started)
+                    notices = pool.submit(bulletin_data, started, args.tulos.with_name("pib.txt") if args.verkkoon else None)
                     sup_job = pool.submit(supplement_data, started)
                     try:
                         issues, warnings = aip.result()
@@ -2813,7 +3037,8 @@ def main():
                 fields, open_track, all_track = build_report(now, obs, fc, issues, pib)
                 live_seed = None
                 if args.verkkoon:
-                    live_seed = weather_seed(now, obs, fc, issues, pib, warnings)
+                    live_seed = weather_seed(now, obs, fc, issues, pib, warnings,
+                                             operations_until=started + OPS_LOOKAHEAD)
                     live_seed["worker"] = save_live_assets(args.tulos.parent, args.tulos.name)
                 save_text(
                     args.tulos,
